@@ -14,6 +14,18 @@ Rendered Markdown preview in an **iTerm2 split pane** — with Mermaid diagrams,
 └──────────────────────────────┴──────────────────────────────┘
 ```
 
+## Screenshots
+
+![Split-pane preview](docs/screenshots/split-pane.png)
+
+![Code blocks, quotes and lists](docs/screenshots/code-and-risks.png)
+
+![Split-pane preview, dark mode](docs/screenshots/split-pane-dark.png)
+
+![Code blocks, quotes and lists, dark mode](docs/screenshots/code-and-risks-dark.png)
+
+Try it yourself: `mdpreview examples/showcase.md`
+
 ## Features
 
 - **Split-pane preview** in iTerm2, rendered by [mdcat](https://github.com/swsnr/mdcat) with inline images.
