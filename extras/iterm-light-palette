@@ -1,0 +1,58 @@
+#!/bin/bash
+set -euo pipefail
+
+if pgrep -xq iTerm2; then
+  echo "Quit iTerm2 first (Cmd+Q), then run this from Terminal.app." >&2
+  exit 1
+fi
+
+BACKUP="$HOME/iterm2-prefs-backup-$(date +%Y%m%d-%H%M%S).plist"
+WORK=$(mktemp -t iterm2prefs).plist
+defaults export com.googlecode.iterm2 "$BACKUP"
+cp "$BACKUP" "$WORK"
+
+/usr/bin/python3 - "$WORK" <<'PY'
+import plistlib, sys
+
+path = sys.argv[1]
+with open(path, "rb") as f:
+    prefs = plistlib.load(f)
+
+def c(hexstr):
+    h = hexstr.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    return {"Red Component": r, "Green Component": g, "Blue Component": b,
+            "Alpha Component": 1, "Color Space": "sRGB"}
+
+ansi = ["#24292F", "#CF222E", "#116329", "#4D2D00", "#0969DA", "#8250DF", "#1B7C83", "#6E7781",
+        "#57606A", "#A40E26", "#1A7F37", "#633C01", "#218BFF", "#A475F9", "#3192AA", "#8C959F"]
+light = {f"Ansi {i} Color": c(h) for i, h in enumerate(ansi)}
+light.update({
+    "Background Color": c("#FFFFFF"),
+    "Foreground Color": c("#1F2328"),
+    "Bold Color": c("#1F2328"),
+    "Cursor Color": c("#0969DA"),
+    "Cursor Text Color": c("#FFFFFF"),
+    "Cursor Guide Color": c("#EAEEF2"),
+    "Selection Color": c("#B6E3FF"),
+    "Selected Text Color": c("#1F2328"),
+    "Link Color": c("#0969DA"),
+    "Badge Color": c("#CF222E"),
+})
+
+for profile in prefs.get("New Bookmarks", []):
+    profile["Use Separate Colors for Light and Dark Mode"] = True
+    for key, value in light.items():
+        profile[f"{key} (Light)"] = value
+    profile["Minimum Contrast (Light)"] = 0.25
+    profile["Use Bright Bold (Light)"] = False
+    print(f"updated profile: {profile.get('Name')}")
+
+with open(path, "wb") as f:
+    plistlib.dump(prefs, f)
+PY
+
+defaults import com.googlecode.iterm2 "$WORK"
+rm -f "$WORK"
+echo "Done. Backup: $BACKUP"
+echo "Restore with: defaults import com.googlecode.iterm2 \"$BACKUP\""

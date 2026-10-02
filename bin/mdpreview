@@ -1,0 +1,225 @@
+#!/bin/bash
+set -u
+
+STATE_DIR="$HOME/.cache/mdpreview"
+CACHE="$STATE_DIR/mermaid"
+PANES="$STATE_DIR/panes"
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+mkdir -p "$STATE_DIR" "$CACHE" "$PANES"
+
+use_owner() {
+  OWNER="$1"
+  OWNER_DIR="$STATE_DIR/sessions/$OWNER"
+  STATE_FILE="$OWNER_DIR/current"
+  PID_FILE="$OWNER_DIR/watch.pid"
+  SPAWN_LOCK="$OWNER_DIR/spawning"
+  WORK="$OWNER_DIR/work"
+  mkdir -p "$OWNER_DIR" "$WORK"
+}
+
+current_session_id() {
+  osascript -e 'tell application "iTerm2" to unique id of current session of current window' 2>/dev/null
+}
+
+resolve_owner() {
+  local sid="${ITERM_SESSION_ID#*:}"
+  [ -n "$sid" ] || sid=$(current_session_id)
+  [ -n "$sid" ] || sid="default"
+  if [ -f "$PANES/$sid" ]; then
+    cat "$PANES/$sid"
+  else
+    echo "$sid"
+  fi
+}
+
+watcher_alive() {
+  local pid
+  if [ -d "$SPAWN_LOCK" ]; then
+    [ $(( $(date +%s) - $(stat -f %m "$SPAWN_LOCK") )) -lt 12 ] && return 0
+    rmdir "$SPAWN_LOCK" 2>/dev/null
+  fi
+  pid=$(cat "$PID_FILE" 2>/dev/null) || return 1
+  [ -n "$pid" ] && ps -p "$pid" -o command= 2>/dev/null | grep -q "mdpreview --watch $OWNER"
+}
+
+open_pane() {
+  mkdir "$SPAWN_LOCK" 2>/dev/null || return 0
+  osascript - "$OWNER" "$SELF" <<'APPLESCRIPT' >/dev/null
+on run argv
+  set sid to item 1 of argv
+  set cmd to (item 2 of argv) & " --watch " & sid
+  tell application "iTerm2"
+    set target to missing value
+    if sid is not "" then
+      repeat with w in windows
+        repeat with t in tabs of w
+          repeat with s in sessions of t
+            if unique id of s is sid then set target to s
+          end repeat
+        end repeat
+      end repeat
+    end if
+    if target is missing value then set target to current session of current window
+    tell target
+      split vertically with default profile command cmd
+      select
+    end tell
+  end tell
+end run
+APPLESCRIPT
+}
+
+appearance() {
+  [ "$(defaults read -g AppleInterfaceStyle 2>/dev/null)" = "Dark" ] && echo dark || echo light
+}
+
+mermaid_theme() {
+  [ "$1" = dark ] && echo dark || echo default
+}
+
+render_uncached() {
+  local theme="$1" mtheme n i h
+  shift
+  mtheme=$(mermaid_theme "$theme")
+  n=$#
+  [ "$n" -eq 0 ] && return
+  rm -f "$WORK"/batch*
+  i=0
+  for h in "$@"; do
+    i=$((i + 1))
+    { printf '```mermaid\n'; cat "$WORK/$h.mmd"; printf '```\n\n'; } >>"$WORK/batch.md"
+  done
+  if mmdc -q -i "$WORK/batch.md" -o "$WORK/batch.out.md" -e png -t "$mtheme" -b transparent -s 2 >/dev/null 2>&1; then
+    i=0
+    for h in "$@"; do
+      i=$((i + 1))
+      mv "$WORK/batch.out-$i.png" "$CACHE/$h.png" 2>/dev/null
+    done
+    return
+  fi
+  for h in "$@"; do
+    mmdc -q -i "$WORK/$h.mmd" -o "$CACHE/$h.png" -t "$mtheme" -b transparent -s 2 >/dev/null 2>"$WORK/$h.err" || rm -f "$CACHE/$h.png"
+  done
+}
+
+prepare() {
+  local file="$1" theme="$2" out="$WORK/doc.md" line h idx=0 inblock=0 uncached=()
+  if ! grep -q '^[[:space:]]*```mermaid' "$file"; then
+    echo "$file"
+    return
+  fi
+  rm -f "$WORK"/*.mmd "$WORK"/*.err "$WORK"/blocks
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$inblock" -eq 0 ] && [[ "$line" =~ ^[[:space:]]*\`\`\`mermaid ]]; then
+      inblock=1
+      idx=$((idx + 1))
+      : >"$WORK/block-$idx"
+    elif [ "$inblock" -eq 1 ] && [[ "$line" =~ ^[[:space:]]*\`\`\`[[:space:]]*$ ]]; then
+      inblock=0
+      h=$( { echo "$theme"; cat "$WORK/block-$idx"; } | shasum | cut -c1-16)
+      mv "$WORK/block-$idx" "$WORK/$h.mmd"
+      echo "$h" >>"$WORK/blocks"
+      [ -f "$CACHE/$h.png" ] || uncached+=("$h")
+    elif [ "$inblock" -eq 1 ]; then
+      printf '%s\n' "$line" >>"$WORK/block-$idx"
+    fi
+  done <"$file"
+  render_uncached "$theme" ${uncached[@]+"${uncached[@]}"}
+  idx=0
+  inblock=0
+  : >"$out"
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$inblock" -eq 0 ] && [[ "$line" =~ ^[[:space:]]*\`\`\`mermaid ]]; then
+      inblock=1
+      idx=$((idx + 1))
+      h=$(sed -n "${idx}p" "$WORK/blocks")
+    elif [ "$inblock" -eq 1 ] && [[ "$line" =~ ^[[:space:]]*\`\`\`[[:space:]]*$ ]]; then
+      inblock=0
+      if [ -f "$CACHE/$h.png" ]; then
+        printf '![diagram](%s)\n' "$CACHE/$h.png" >>"$out"
+      else
+        {
+          printf '> **Mermaid render failed**\n>\n'
+          grep -v '^.\{0,12\}\(at \|Parser\.\)' "$WORK/$h.err" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -v '^[[:space:]]*$' | head -4 | sed 's/^/> /'
+          printf '\n```text\n'
+          cat "$WORK/$h.mmd"
+          printf '```\n'
+        } >>"$out"
+      fi
+    elif [ "$inblock" -eq 0 ]; then
+      printf '%s\n' "$line" >>"$out"
+    fi
+  done <"$file"
+  [ "$inblock" -eq 1 ] && cat "$WORK/$h.mmd" >>"$out" 2>/dev/null
+  echo "$out"
+}
+
+drain_input() {
+  local junk
+  while read -rs -t 1 -n 256 junk; do :; done
+}
+
+render() {
+  local file="$1" theme="$2" cols src
+  cols=$(tput cols)
+  if [ ! -f "$file" ]; then
+    printf '\033]1337;ClearScrollback\007\033[H\033[2J'
+    printf 'File not found: %s\n' "$file"
+    return
+  fi
+  src=$(prepare "$file" "$theme")
+  printf '\033]1337;ClearScrollback\007\033[H\033[2J'
+  printf '\033[7m %s \033[0m\n\n' "$file"
+  (cd "$(dirname "$file")" && mdcat --theme "$theme" --columns "$cols" "$src")
+  printf '\n\033[2m[q] quit  [r] reload\033[0m\n'
+  drain_input
+}
+
+watch() {
+  local pane="${ITERM_SESSION_ID#*:}"
+  echo $$ >"$PID_FILE"
+  rmdir "$SPAWN_LOCK" 2>/dev/null
+  [ -n "$pane" ] && echo "$OWNER" >"$PANES/$pane"
+  trap 'rm -f "$PID_FILE"; [ -n "$pane" ] && rm -f "$PANES/$pane"' EXIT
+  trap 'exit 0' HUP INT TERM
+  find "$CACHE" -name '*.png' -mtime +7 -delete 2>/dev/null
+  local rendered="" rendered_file="" prev="" sig file theme key
+  while true; do
+    file=$(cat "$STATE_FILE" 2>/dev/null)
+    theme=$(appearance)
+    sig="$file:$(stat -f %m "$file" 2>/dev/null):$theme:$(tput cols)"
+    if [ -n "$file" ] && [ "$sig" != "$rendered" ]; then
+      if [ "$file" != "$rendered_file" ] || [ "$sig" = "$prev" ]; then
+        render "$file" "$theme"
+        rendered="$sig"
+        rendered_file="$file"
+      fi
+    fi
+    prev="$sig"
+    key=""
+    read -rs -n 1 -t 1 key
+    case "$key" in
+      q) exit 0 ;;
+      r) rendered="" ;;
+      $'\e') drain_input ;;
+    esac
+  done
+}
+
+case "${1:-}" in
+  --watch) use_owner "${2:-default}"; watch ;;
+  "") echo "usage: mdpreview <file.md>" >&2; exit 1 ;;
+  *)
+    file="$1"
+    [ -f "$file" ] || [ -z "${2:-}" ] || file="$2/$1"
+    case "$file" in
+      *.md|*.markdown|*.MD) ;;
+      *) exec open "$file" ;;
+    esac
+    case "$file" in /*) ;; *) file="$PWD/$file" ;; esac
+    use_owner "$(resolve_owner)"
+    printf '%s' "$file" >"$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
+    watcher_alive || open_pane
+    ;;
+esac
