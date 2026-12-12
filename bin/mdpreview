@@ -171,7 +171,9 @@ render() {
   src=$(prepare "$file" "$theme")
   printf '\033]1337;ClearScrollback\007\033[H\033[2J'
   printf '\033[7m %s \033[0m\n\n' "$file"
-  (cd "$(dirname "$file")" && mdcat --theme "$theme" --columns "$cols" "$src")
+  # Read from stdin so mdcat resolves relative links against the source file's
+  # folder (the cwd), not the session work dir that holds the Mermaid-rewritten copy.
+  (cd "$(dirname "$file")" && mdcat --theme "$theme" --columns "$cols" - <"$src")
   printf '\n\033[2m[q] quit  [r] reload\033[0m\n'
   drain_input
 }
